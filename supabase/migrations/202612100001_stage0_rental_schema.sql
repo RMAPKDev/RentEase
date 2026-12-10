@@ -750,8 +750,6 @@ set public = false,
     file_size_limit = excluded.file_size_limit,
     allowed_mime_types = excluded.allowed_mime_types;
 
-alter table storage.objects enable row level security;
-
 create policy "proof_objects_insert_submitted_by_tenant" on storage.objects
     for insert to authenticated with check (
         bucket_id = 'rental-proofs'

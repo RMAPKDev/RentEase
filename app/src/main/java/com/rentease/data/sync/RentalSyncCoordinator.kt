@@ -55,7 +55,7 @@ class RentalSyncCoordinator(
         do {
             val page = remote.pullChanges(kind, watermark, offset, pageSize)
             for (record in page) {
-                val remoteRecord = record.toCachedRecord(kind, accountUserId)
+                val remoteRecord = record.jsonObject.toCachedRecord(kind, accountUserId)
                 val current = cache.find(kind, remoteRecord.id, accountUserId)
                 if (current?.syncState == PENDING) {
                     if (current.clientMutationId == remoteRecord.clientMutationId) {

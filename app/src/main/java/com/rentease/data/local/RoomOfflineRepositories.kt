@@ -23,28 +23,24 @@ import com.rentease.domain.repository.ReportRepository
 import com.rentease.domain.repository.TenantRepository
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.KSerializer
-import kotlinx.serialization.encodeToJsonElement
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
-private data class RecordSpec<T : SyncRecord>(
-    val kind: String,
-    val serializer: KSerializer<T>,
-)
-
-private class RoomOfflineRepository<T : SyncRecord>(
+open class RoomOfflineRepository<T : SyncRecord> protected constructor(
     private val cache: RecordCache,
     private val accountScope: AccountScope,
     private val json: Json,
-    private val spec: RecordSpec<T>,
+    private val kind: String,
+    private val serializer: KSerializer<T>,
 ) : OfflineRepository<T> {
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeActive(): Flow<List<T>> =
@@ -52,32 +48,32 @@ private class RoomOfflineRepository<T : SyncRecord>(
             if (accountUserId == null) {
                 flowOf(emptyList<T>())
             } else {
-                cache.observeActive(spec.kind, accountUserId).map { entries ->
-                    entries.map { json.decodeFromString(spec.serializer, it.payloadJson) }
+                cache.observeActive(kind, accountUserId).map { entries ->
+                    entries.map { json.decodeFromString(serializer, it.payloadJson) }
                 }
             }
         }
 
     override suspend fun find(id: String): T? {
         val accountUserId = accountScope.requireUserId()
-        val record = cache.find(spec.kind, id, accountUserId) ?: return null
+        val record = cache.find(kind, id, accountUserId) ?: return null
         if (record.deletedAt != null) return null
-        return json.decodeFromString(spec.serializer, record.payloadJson)
+        return json.decodeFromString(serializer, record.payloadJson)
     }
 
     override suspend fun save(record: T) {
         val accountUserId = accountScope.requireUserId()
-        val previous = cache.find(spec.kind, record.id, accountUserId)
+        val previous = cache.find(kind, record.id, accountUserId)
         val now = Instant.now().toString()
         val mutationId = UUID.randomUUID().toString()
-        val payload = json.encodeToJsonElement(spec.serializer, record).jsonObject.toMutableMap()
+        val payload = json.encodeToJsonElement(serializer, record).jsonObject.toMutableMap()
         payload["updated_at"] = JsonPrimitive(now)
         payload["client_mutation_id"] = JsonPrimitive(mutationId)
         val encoded = JsonObject(payload).toString()
         cache.put(
             CachedRecordEntity(
                 accountUserId = accountUserId,
-                kind = spec.kind,
+                kind = kind,
                 id = record.id,
                 ownerId = record.ownerId,
                 payloadJson = encoded,
@@ -92,8 +88,8 @@ private class RoomOfflineRepository<T : SyncRecord>(
 
     override suspend fun softDelete(id: String) {
         val accountUserId = accountScope.requireUserId()
-        val previous = cache.find(spec.kind, id, accountUserId)
-            ?: throw NoSuchElementException("Cannot delete missing ${spec.kind} record")
+        val previous = cache.find(kind, id, accountUserId)
+            ?: throw NoSuchElementException("Cannot delete missing $kind record")
         val now = Instant.now().toString()
         val mutationId = UUID.randomUUID().toString()
         val payload = json.parseToJsonElement(previous.payloadJson).jsonObject.toMutableMap()
@@ -117,28 +113,37 @@ private class RoomOfflineRepository<T : SyncRecord>(
 }
 
 class RoomPropertyRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    PropertyRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("properties", Property.serializer()))
+    RoomOfflineRepository<Property>(cache, accountScope, json, "properties", Property.serializer()),
+    PropertyRepository
 
 class RoomTenantRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    TenantRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("tenants", Tenant.serializer()))
+    RoomOfflineRepository<Tenant>(cache, accountScope, json, "tenants", Tenant.serializer()),
+    TenantRepository
 
 class RoomLeaseRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    LeaseRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("leases", Lease.serializer()))
+    RoomOfflineRepository<Lease>(cache, accountScope, json, "leases", Lease.serializer()),
+    LeaseRepository
 
 class RoomChargeRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    ChargeRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("charges", Charge.serializer()))
+    RoomOfflineRepository<Charge>(cache, accountScope, json, "charges", Charge.serializer()),
+    ChargeRepository
 
 class RoomInvoiceRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    InvoiceRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("invoices", Invoice.serializer()))
+    RoomOfflineRepository<Invoice>(cache, accountScope, json, "invoices", Invoice.serializer()),
+    InvoiceRepository
 
 class RoomPaymentRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    PaymentRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("payments", Payment.serializer()))
+    RoomOfflineRepository<Payment>(cache, accountScope, json, "payments", Payment.serializer()),
+    PaymentRepository
 
 class RoomProofRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    ProofRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("proofs", Proof.serializer()))
+    RoomOfflineRepository<Proof>(cache, accountScope, json, "proofs", Proof.serializer()),
+    ProofRepository
 
 class RoomReportRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    ReportRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("reports", Report.serializer()))
+    RoomOfflineRepository<Report>(cache, accountScope, json, "reports", Report.serializer()),
+    ReportRepository
 
 class RoomNotificationRepository(cache: RecordCache, accountScope: AccountScope, json: Json) :
-    NotificationRepository by RoomOfflineRepository(cache, accountScope, json, RecordSpec("notifications", RentalNotification.serializer()))
+    RoomOfflineRepository<RentalNotification>(cache, accountScope, json, "notifications", RentalNotification.serializer()),
+    NotificationRepository

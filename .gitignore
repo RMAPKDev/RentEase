@@ -16,3 +16,4 @@ npm-debug.log*
 *.iml
 *.log
 supabase/.temp/
+supabase/.branches/
