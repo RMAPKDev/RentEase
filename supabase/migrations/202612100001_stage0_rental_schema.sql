@@ -15,13 +15,20 @@ create table public.account_memberships (
     user_id uuid not null references auth.users (id) on delete cascade,
     role text not null check (role in ('owner', 'manager', 'accountant', 'tenant')),
     tenant_id uuid,
+    property_id uuid,
     created_at timestamptz not null default now(),
-    check ((role = 'tenant' and tenant_id is not null) or (role <> 'tenant' and tenant_id is null))
+    constraint account_memberships_role_scope_check check (
+        (role = 'tenant' and tenant_id is not null and property_id is null)
+        or (role = 'manager' and tenant_id is null and property_id is not null)
+        or (role in ('owner', 'accountant') and tenant_id is null and property_id is null)
+    )
 );
-
 create unique index account_memberships_staff_unique
+    on public.account_memberships (owner_id, user_id, property_id)
+    where role = 'manager';
+create unique index account_memberships_owner_accountant_unique
     on public.account_memberships (owner_id, user_id)
-    where role <> 'tenant';
+    where role in ('owner', 'accountant');
 create unique index account_memberships_tenant_unique
     on public.account_memberships (owner_id, user_id, tenant_id)
     where role = 'tenant';
@@ -59,6 +66,9 @@ create index tenants_email_idx on public.tenants (owner_id, lower(email));
 alter table public.account_memberships
     add constraint account_memberships_tenant_fk
     foreign key (owner_id, tenant_id) references public.tenants (owner_id, id) on delete cascade;
+alter table public.account_memberships
+    add constraint account_memberships_property_fk
+    foreign key (owner_id, property_id) references public.properties (owner_id, id) on delete cascade;
 
 create table public.leases (
     id uuid primary key default gen_random_uuid(),
@@ -216,6 +226,7 @@ create table public.tenant_invites (
     token_hash text not null unique,
     expires_at timestamptz not null,
     accepted_at timestamptz,
+    revoked_at timestamptz,
     created_at timestamptz not null default now(),
     foreign key (owner_id, tenant_id) references public.tenants (owner_id, id) on delete cascade
 );
@@ -243,7 +254,25 @@ as $$
             from public.account_memberships m
             where m.owner_id = p_owner_id
               and m.user_id = auth.uid()
-              and m.role in ('owner', 'manager', 'accountant')
+              and m.role in ('owner', 'accountant')
+        );
+$$;
+
+create or replace function public.can_read_property(p_owner_id uuid, p_property_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select public.can_read_owner(p_owner_id)
+        or exists (
+            select 1
+            from public.account_memberships m
+            where m.owner_id = p_owner_id
+              and m.user_id = auth.uid()
+              and m.role = 'manager'
+              and m.property_id = p_property_id
         );
 $$;
 
@@ -299,6 +328,12 @@ as $$
         where t.owner_id = p_owner_id
           and t.property_id = p_property_id
           and t.deleted_at is null
+          and exists (
+              select 1 from public.properties p
+              where p.owner_id = t.owner_id
+                and p.id = t.property_id
+                and p.deleted_at is null
+          )
     );
 $$;
 
@@ -332,7 +367,7 @@ begin
 
     insert into public.account_memberships (owner_id, user_id, role)
     values (new.id, new.id, 'owner')
-    on conflict (owner_id, user_id) where role <> 'tenant' do nothing;
+    on conflict (owner_id, user_id) where role in ('owner', 'accountant') do nothing;
     return new;
 end;
 $$;
@@ -417,6 +452,7 @@ begin
     )
       and i.expires_at > now()
       and i.accepted_at is null
+      and i.revoked_at is null
       and lower(i.invited_email) = jwt_email
     for update;
 
@@ -594,7 +630,7 @@ create policy "memberships_owner_delete" on public.account_memberships
 
 create policy "properties_owner_read" on public.properties
     for select to authenticated using (
-        public.can_read_owner(owner_id) or public.is_tenant_on_property(owner_id, id)
+        public.can_read_property(owner_id, id) or public.is_tenant_on_property(owner_id, id)
     );
 create policy "properties_owner_insert" on public.properties
     for insert to authenticated with check (public.can_write_owner(owner_id));
@@ -603,7 +639,14 @@ create policy "properties_owner_update" on public.properties
     with check (public.can_write_owner(owner_id));
 
 create policy "tenants_owner_read" on public.tenants
-    for select to authenticated using (public.can_read_owner(owner_id) or public.is_tenant_for(owner_id, id));
+    for select to authenticated using (
+        public.can_read_property(owner_id, property_id)
+        or (
+            deleted_at is null
+            and public.is_tenant_for(owner_id, id)
+            and public.is_tenant_on_property(owner_id, property_id)
+        )
+    );
 create policy "tenants_owner_insert" on public.tenants
     for insert to authenticated with check (public.can_write_owner(owner_id));
 create policy "tenants_owner_update" on public.tenants
@@ -611,7 +654,10 @@ create policy "tenants_owner_update" on public.tenants
     with check (public.can_write_owner(owner_id));
 
 create policy "leases_related_read" on public.leases
-    for select to authenticated using (public.can_read_owner(owner_id) or public.is_tenant_for(owner_id, tenant_id));
+    for select to authenticated using (
+        public.can_read_property(owner_id, property_id)
+        or (deleted_at is null and public.is_tenant_for(owner_id, tenant_id))
+    );
 create policy "leases_owner_insert" on public.leases
     for insert to authenticated with check (public.can_write_owner(owner_id));
 create policy "leases_owner_update" on public.leases
@@ -619,7 +665,16 @@ create policy "leases_owner_update" on public.leases
     with check (public.can_write_owner(owner_id));
 
 create policy "charges_related_read" on public.charges
-    for select to authenticated using (public.can_read_owner(owner_id) or public.is_tenant_for(owner_id, tenant_id));
+    for select to authenticated using (
+        public.can_read_owner(owner_id)
+        or exists (
+            select 1 from public.leases l
+            where l.owner_id = charges.owner_id
+              and l.id = charges.lease_id
+              and public.can_read_property(l.owner_id, l.property_id)
+        )
+        or (deleted_at is null and public.is_tenant_for(owner_id, tenant_id))
+    );
 create policy "charges_owner_insert" on public.charges
     for insert to authenticated with check (public.can_write_owner(owner_id));
 create policy "charges_owner_update" on public.charges
@@ -627,7 +682,16 @@ create policy "charges_owner_update" on public.charges
     with check (public.can_write_owner(owner_id));
 
 create policy "invoices_related_read" on public.invoices
-    for select to authenticated using (public.can_read_owner(owner_id) or public.is_tenant_for(owner_id, tenant_id));
+    for select to authenticated using (
+        public.can_read_owner(owner_id)
+        or exists (
+            select 1 from public.leases l
+            where l.owner_id = invoices.owner_id
+              and l.id = invoices.lease_id
+              and public.can_read_property(l.owner_id, l.property_id)
+        )
+        or (deleted_at is null and public.is_tenant_for(owner_id, tenant_id))
+    );
 create policy "invoices_owner_insert" on public.invoices
     for insert to authenticated with check (public.can_write_owner(owner_id));
 create policy "invoices_owner_update" on public.invoices
@@ -635,7 +699,16 @@ create policy "invoices_owner_update" on public.invoices
     with check (public.can_write_owner(owner_id));
 
 create policy "payments_related_read" on public.payments
-    for select to authenticated using (public.can_read_owner(owner_id) or public.is_tenant_for(owner_id, tenant_id));
+    for select to authenticated using (
+        public.can_read_owner(owner_id)
+        or exists (
+            select 1 from public.leases l
+            where l.owner_id = payments.owner_id
+              and l.id = payments.lease_id
+              and public.can_read_property(l.owner_id, l.property_id)
+        )
+        or (deleted_at is null and public.is_tenant_for(owner_id, tenant_id))
+    );
 
 create policy "allocations_related_read" on public.payment_allocations
     for select to authenticated using (
@@ -644,12 +717,30 @@ create policy "allocations_related_read" on public.payment_allocations
             select 1 from public.payments p
             where p.owner_id = payment_allocations.owner_id
               and p.id = payment_allocations.payment_id
-              and public.is_tenant_for(p.owner_id, p.tenant_id)
+              and (
+                  public.is_tenant_for(p.owner_id, p.tenant_id)
+                  or exists (
+                      select 1 from public.leases l
+                      where l.owner_id = p.owner_id
+                        and l.id = p.lease_id
+                        and public.can_read_property(l.owner_id, l.property_id)
+                  )
+              )
         )
+        and (deleted_at is null or public.can_read_owner(owner_id))
     );
 
 create policy "proofs_related_read" on public.proofs
-    for select to authenticated using (public.can_read_owner(owner_id) or public.is_tenant_for(owner_id, tenant_id));
+    for select to authenticated using (
+        public.can_read_owner(owner_id)
+        or exists (
+            select 1 from public.tenants t
+            where t.owner_id = proofs.owner_id
+              and t.id = proofs.tenant_id
+              and public.can_read_property(t.owner_id, t.property_id)
+        )
+        or (deleted_at is null and public.is_tenant_for(owner_id, tenant_id))
+    );
 create policy "proofs_tenant_insert_own_pending" on public.proofs
     for insert to authenticated with check (
         submitted_by = (select auth.uid())
@@ -671,8 +762,19 @@ create policy "reports_owner_update" on public.reports
 create policy "notifications_related_read" on public.notifications
     for select to authenticated using (
         public.can_read_owner(owner_id)
-        or recipient_user_id = (select auth.uid())
-        or (tenant_id is not null and public.is_tenant_for(owner_id, tenant_id))
+        or (
+            deleted_at is null
+            and (
+                recipient_user_id = (select auth.uid())
+                or (tenant_id is not null and public.is_tenant_for(owner_id, tenant_id))
+                or exists (
+                    select 1 from public.tenants t
+                    where t.owner_id = notifications.owner_id
+                      and t.id = notifications.tenant_id
+                      and public.can_read_property(t.owner_id, t.property_id)
+                )
+            )
+        )
     );
 create policy "notifications_owner_insert" on public.notifications
     for insert to authenticated with check (
@@ -721,6 +823,7 @@ from public, anon;
 revoke all on public.client_mutations from authenticated;
 
 revoke all on function public.can_read_owner(uuid) from public, anon;
+revoke all on function public.can_read_property(uuid, uuid) from public, anon;
 revoke all on function public.can_write_owner(uuid) from public, anon;
 revoke all on function public.is_tenant_for(uuid, uuid) from public, anon;
 revoke all on function public.is_tenant_on_property(uuid, uuid) from public, anon;
@@ -728,6 +831,7 @@ revoke all on function public.is_account_owner(uuid) from public, anon;
 revoke all on function public.handle_new_auth_user() from public, anon, authenticated;
 revoke all on function public.track_client_mutation() from public, anon, authenticated;
 grant execute on function public.can_read_owner(uuid) to authenticated;
+grant execute on function public.can_read_property(uuid, uuid) to authenticated;
 grant execute on function public.can_write_owner(uuid) to authenticated;
 grant execute on function public.is_tenant_for(uuid, uuid) to authenticated;
 grant execute on function public.is_tenant_on_property(uuid, uuid) to authenticated;
@@ -767,9 +871,20 @@ create policy "proof_objects_read_related" on storage.objects
     for select to authenticated using (
         bucket_id = 'rental-proofs'
         and exists (
-            select 1 from public.proofs p
+            select 1
+            from public.proofs p
+            join public.tenants t
+              on t.owner_id = p.owner_id
+             and t.id = p.tenant_id
             where p.object_path = storage.objects.name
-              and (public.can_read_owner(p.owner_id) or public.is_tenant_for(p.owner_id, p.tenant_id))
+              and (
+                  public.can_read_property(p.owner_id, t.property_id)
+                  or (
+                      p.deleted_at is null
+                      and t.deleted_at is null
+                      and public.is_tenant_for(p.owner_id, p.tenant_id)
+                  )
+              )
               and p.deleted_at is null
         )
     );
