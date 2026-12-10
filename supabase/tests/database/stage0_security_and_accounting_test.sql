@@ -631,7 +631,7 @@ select is(
 select is(
     (select count(*)::integer from public.tenants where id = '00000000-0000-4000-8000-000000000205'),
     0,
-    'tenant cannot read membership rows on a deleted property'
+    'tenant cannot read tenant row on a deleted property'
 );
 
 select set_config('request.jwt.claim.sub', '00000000-0000-4000-8000-000000000001', true);
